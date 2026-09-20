@@ -200,3 +200,9 @@ aitk_db.db-shm
 /fixit.sh
 /Krea2_turbo_00003_.png
 /scripts/embed_civitai_metadata was working.ps1
+
+original_repo
+.next
+testing/.model_test_outputs
+testing/.engine_test_outputs
+testing/.*

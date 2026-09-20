@@ -286,6 +286,14 @@ export default function JobsTable({ onlyActive = false, filter = '', job_type = 
         let title: React.ReactNode = row.name;
         let href = `/jobs/${row.id}`;
         // if (row.job_type === 'train') title = `Train: ${title}`;
+        if (row.job_type === 'inference') {
+          href = `/generate?job=${row.id}`;
+          title = (
+            <>
+              <small className="opacity-50">INFERENCE ENGINE: </small> {row.name}
+            </>
+          );
+        }
         if (row.job_type === 'caption') {
           let paths: string[] = [];
           try {

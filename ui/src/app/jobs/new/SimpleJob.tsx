@@ -1,9 +1,7 @@
 'use client';
 import React, { useMemo, useState, useEffect, useRef, useCallback } from 'react';
 import {
-  modelArchs,
   ModelArch,
-  groupedModelOptions,
   quantizationOptions,
   defaultQtype,
   jobTypeOptions,
@@ -11,6 +9,7 @@ import {
   isOstrisBackedQtype,
   parseQtypeAra,
 } from './options';
+import { useModelArchs } from '@/extensions/modelArchs';
 import { defaultCompileOptions, defaultDatasetConfig, defaultVoiceCloneConfig } from './jobConfig';
 import { GroupedSelectOption, JobConfig, SelectOption, VoiceCloneConfig } from '@/types';
 import { objectCopy, tagsToObj, objToTags } from '@/utils/basic';
@@ -181,9 +180,10 @@ export default function SimpleJob({
   isLoading,
   sampleOnly = false,
 }: Props) {
+  const { archs: modelArchs, groupedModelOptions } = useModelArchs();
   const modelArch = useMemo(() => {
     return modelArchs.find(a => a.name === jobConfig.config.process[0].model.arch) as ModelArch;
-  }, [jobConfig.config.process[0].model.arch]);
+  }, [modelArchs, jobConfig.config.process[0].model.arch]);
 
   const { settings: globalSettings } = useSettings();
   const gemmaApiKeyConfigured = !!(globalSettings.GEMMA_API_KEY && globalSettings.GEMMA_API_KEY.trim() !== '');
@@ -306,6 +306,8 @@ export default function SimpleJob({
     setJobConfig(datasets, 'config.process[0].datasets');
   };
   const isAudioModel = !!(modelArch?.group === 'audio');
+  // text-generating models: samples are media in, text out (no size)
+  const isLlmModel = !!(modelArch?.group === 'llm');
 
   const taggedSampleArr: Record<string, any>[] | null = useMemo(() => {
     if (!modelArch) return null;
@@ -437,6 +439,9 @@ export default function SimpleJob({
     numDatasetCols -= 1;
     numSampleTopCols -= 1;
   }
+  if (isLlmModel) {
+    numSampleTopCols -= 1;
+  }
   if (numDatasetCols == 3) {
     datasetStyleClass = 'grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6';
   }
@@ -503,7 +508,7 @@ export default function SimpleJob({
               label="Model Architecture"
               value={jobConfig.config.process[0].model.arch}
               onChange={value => {
-                handleModelArchChange(jobConfig.config.process[0].model.arch, value, jobConfig, setJobConfig);
+                handleModelArchChange(modelArchs, jobConfig.config.process[0].model.arch, value, jobConfig, setJobConfig);
               }}
               options={groupedModelOptions}
             />
@@ -520,6 +525,18 @@ export default function SimpleJob({
               placeholder=""
               required
             />
+            {modelArch?.additionalSections?.includes('model.model_kwargs.instruction') && (
+              <TextAreaInput
+                label="LLM Prompt"
+                className="pt-2"
+                rows={2}
+                docKey="model.model_kwargs.instruction"
+                value={jobConfig.config.process[0].model.model_kwargs?.instruction ?? ''}
+                onChange={value => setJobConfig(value, 'config.process[0].model.model_kwargs.instruction')}
+                placeholder="Describe this in detail."
+                required
+              />
+            )}
             {modelArch?.additionalSections?.includes('model.assistant_lora_path') && (
               <TextInput
                 label="Training Adapter Path"
@@ -548,16 +565,26 @@ export default function SimpleJob({
                 placeholder=""
               />
             )}
-            {modelArch?.customModelSelectOptions?.map(customOption => (
-              <SelectInput
-                key={customOption.label}
-                label={customOption.label}
-                value={customOption.getValue(jobConfig) ?? ''}
-                doc={customOption.doc}
-                onChange={value => customOption.onChange(value, jobConfig, setJobConfig)}
-                options={customOption.options}
-              />
-            ))}
+            {modelArch?.customModelSelectOptions?.map(customOption =>
+              customOption.type === 'checkbox' ? (
+                <Checkbox
+                  key={customOption.label}
+                  label={customOption.label}
+                  checked={customOption.getValue(jobConfig)}
+                  doc={customOption.doc}
+                  onChange={value => customOption.onChange(value, jobConfig, setJobConfig)}
+                />
+              ) : (
+                <SelectInput
+                  key={customOption.label}
+                  label={customOption.label}
+                  value={customOption.getValue(jobConfig) ?? ''}
+                  doc={customOption.doc}
+                  onChange={value => customOption.onChange(value, jobConfig, setJobConfig)}
+                  options={customOption.options}
+                />
+              ),
+            )}
             {modelArch?.modelNotes && (
               <div className="pt-2">
                 <button
@@ -764,7 +791,7 @@ export default function SimpleJob({
                 }}
                 options={transformerQuantizationOptions}
               />
-              {!disableSections.includes('model.quantize_te') && !useGemmaApi && (
+              {!disableSections.includes('model.quantize_te') && !useGemmaApi && !isLlmModel && (
                 <SelectInput
                   label="Text Encoder"
                   value={
@@ -816,6 +843,8 @@ export default function SimpleJob({
                     </>
                   );
                 })()}
+              {!isLlmModel && (
+                <>
               <FormGroup label="Compile Options">
                 <></>
               </FormGroup>
@@ -859,6 +888,8 @@ export default function SimpleJob({
                     checked={jobConfig.config.process[0].model.compile_fullgraph ?? false}
                     onChange={value => setJobConfig(value, 'config.process[0].model.compile_fullgraph')}
                   />
+                </>
+              )}
                 </>
               )}
             </Card>
@@ -1095,56 +1126,58 @@ export default function SimpleJob({
                   required
                 />
               </div>
-              <div>
-                {disableSections.includes('train.timestep_type') ? null : (
+              {!isLlmModel && (
+                <div>
+                  {disableSections.includes('train.timestep_type') ? null : (
+                    <SelectInput
+                      label="Timestep Type"
+                      value={jobConfig.config.process[0].train.timestep_type}
+                      disabled={disableSections.includes('train.timestep_type') || false}
+                      onChange={value => setJobConfig(value, 'config.process[0].train.timestep_type')}
+                      options={[
+                        { value: 'sigmoid', label: 'Sigmoid' },
+                        { value: 'linear', label: 'Linear' },
+                        { value: 'shift', label: 'Shift' },
+                        { value: 'weighted', label: 'Weighted' },
+                      ]}
+                    />
+                  )}
                   <SelectInput
-                    label="Timestep Type"
-                    value={jobConfig.config.process[0].train.timestep_type}
-                    disabled={disableSections.includes('train.timestep_type') || false}
-                    onChange={value => setJobConfig(value, 'config.process[0].train.timestep_type')}
+                    label="Timestep Bias"
+                    className="pt-2"
+                    value={jobConfig.config.process[0].train.content_or_style}
+                    onChange={value => setJobConfig(value, 'config.process[0].train.content_or_style')}
                     options={[
-                      { value: 'sigmoid', label: 'Sigmoid' },
-                      { value: 'linear', label: 'Linear' },
-                      { value: 'shift', label: 'Shift' },
-                      { value: 'weighted', label: 'Weighted' },
+                      { value: 'balanced', label: 'Balanced' },
+                      { value: 'content', label: 'High Noise' },
+                      { value: 'style', label: 'Low Noise' },
                     ]}
                   />
-                )}
-                <SelectInput
-                  label="Timestep Bias"
-                  className="pt-2"
-                  value={jobConfig.config.process[0].train.content_or_style}
-                  onChange={value => setJobConfig(value, 'config.process[0].train.content_or_style')}
-                  options={[
-                    { value: 'balanced', label: 'Balanced' },
-                    { value: 'content', label: 'High Noise' },
-                    { value: 'style', label: 'Low Noise' },
-                  ]}
-                />
-                <SelectInput
-                  label="Loss Type"
-                  className="pt-2"
-                  value={jobConfig.config.process[0].train.loss_type}
-                  onChange={value => setJobConfig(value, 'config.process[0].train.loss_type')}
-                  options={[
-                    { value: 'mse', label: 'Mean Squared Error' },
-                    { value: 'mae', label: 'Mean Absolute Error' },
-                    { value: 'wavelet', label: 'Wavelet' },
-                    { value: 'stepped', label: 'Stepped Recovery' },
-                  ]}
-                />
-                {modelArch?.additionalSections?.includes('train.audio_loss_multiplier') && (
-                  <NumberInput
-                    label="Audio Loss Multiplier"
+                  <SelectInput
+                    label="Loss Type"
                     className="pt-2"
-                    value={jobConfig.config.process[0].train.audio_loss_multiplier ?? 1.0}
-                    onChange={value => setJobConfig(value, 'config.process[0].train.audio_loss_multiplier')}
-                    placeholder="eg. 1.0"
-                    docKey={'train.audio_loss_multiplier'}
-                    min={0}
+                    value={jobConfig.config.process[0].train.loss_type}
+                    onChange={value => setJobConfig(value, 'config.process[0].train.loss_type')}
+                    options={[
+                      { value: 'mse', label: 'Mean Squared Error' },
+                      { value: 'mae', label: 'Mean Absolute Error' },
+                      { value: 'wavelet', label: 'Wavelet' },
+                      { value: 'stepped', label: 'Stepped Recovery' },
+                    ]}
                   />
-                )}
-              </div>
+                  {modelArch?.additionalSections?.includes('train.audio_loss_multiplier') && (
+                    <NumberInput
+                      label="Audio Loss Multiplier"
+                      className="pt-2"
+                      value={jobConfig.config.process[0].train.audio_loss_multiplier ?? 1.0}
+                      onChange={value => setJobConfig(value, 'config.process[0].train.audio_loss_multiplier')}
+                      placeholder="eg. 1.0"
+                      docKey={'train.audio_loss_multiplier'}
+                      min={0}
+                    />
+                  )}
+                </div>
+              )}
               <div>
                 <FormGroup label="EMA (Exponential Moving Average)">
                   <Checkbox
@@ -1165,32 +1198,34 @@ export default function SimpleJob({
                   />
                 )}
 
-                <FormGroup label="Text Encoder Optimizations" className="pt-2">
-                  {!disableSections.includes('train.unload_text_encoder') && (
+                {!isLlmModel && (
+                  <FormGroup label="Text Encoder Optimizations" className="pt-2">
+                    {!disableSections.includes('train.unload_text_encoder') && (
+                      <Checkbox
+                        label="Unload TE"
+                        checked={jobConfig.config.process[0].train.unload_text_encoder || false}
+                        docKey={'train.unload_text_encoder'}
+                        onChange={value => {
+                          setJobConfig(value, 'config.process[0].train.unload_text_encoder');
+                          if (value) {
+                            setJobConfig(false, 'config.process[0].train.cache_text_embeddings');
+                          }
+                        }}
+                      />
+                    )}
                     <Checkbox
-                      label="Unload TE"
-                      checked={jobConfig.config.process[0].train.unload_text_encoder || false}
-                      docKey={'train.unload_text_encoder'}
+                      label="Cache Text Embeddings"
+                      checked={jobConfig.config.process[0].train.cache_text_embeddings || false}
+                      docKey={'train.cache_text_embeddings'}
                       onChange={value => {
-                        setJobConfig(value, 'config.process[0].train.unload_text_encoder');
+                        setJobConfig(value, 'config.process[0].train.cache_text_embeddings');
                         if (value) {
-                          setJobConfig(false, 'config.process[0].train.cache_text_embeddings');
+                          setJobConfig(false, 'config.process[0].train.unload_text_encoder');
                         }
                       }}
                     />
-                  )}
-                  <Checkbox
-                    label="Cache Text Embeddings"
-                    checked={jobConfig.config.process[0].train.cache_text_embeddings || false}
-                    docKey={'train.cache_text_embeddings'}
-                    onChange={value => {
-                      setJobConfig(value, 'config.process[0].train.cache_text_embeddings');
-                      if (value) {
-                        setJobConfig(false, 'config.process[0].train.unload_text_encoder');
-                      }
-                    }}
-                  />
-                </FormGroup>
+                  </FormGroup>
+                )}
                 {jobConfig.config.process[0].datasets.length > 1 && (
                   <FormGroup label="Multi-Dataset" className="pt-2">
                     <Checkbox
@@ -1282,44 +1317,47 @@ export default function SimpleJob({
                     )}
                   </>
                 )}
-                <FormGroup label="Other" className="pt-2">
-                  <>
-                    <Checkbox
-                      label="Contrastive Guidance Loss"
-                      docKey={'train.do_guidance_loss'}
-                      className="pt-1"
-                      checked={jobConfig.config.process[0].train.do_guidance_loss || false}
-                      onChange={value => {
-                        if (value) {
-                          setJobConfig(true, 'config.process[0].train.do_guidance_loss');
-                          if (!jobConfig.config.process[0].train.guidance_loss_target) {
-                            setJobConfig(4.0, 'config.process[0].train.guidance_loss_target');
+                {!isLlmModel && (
+                  <FormGroup label="Other" className="pt-2">
+                    <>
+                      <Checkbox
+                        label="Contrastive Guidance Loss"
+                        docKey={'train.do_guidance_loss'}
+                        className="pt-1"
+                        checked={jobConfig.config.process[0].train.do_guidance_loss || false}
+                        onChange={value => {
+                          if (value) {
+                            setJobConfig(true, 'config.process[0].train.do_guidance_loss');
+                            if (!jobConfig.config.process[0].train.guidance_loss_target) {
+                              setJobConfig(4.0, 'config.process[0].train.guidance_loss_target');
+                            }
+                          } else {
+                            setJobConfig(undefined, 'config.process[0].train.do_guidance_loss');
+                            setJobConfig(undefined, 'config.process[0].train.guidance_loss_target');
                           }
-                        } else {
-                          setJobConfig(undefined, 'config.process[0].train.do_guidance_loss');
-                          setJobConfig(undefined, 'config.process[0].train.guidance_loss_target');
-                        }
-                      }}
-                    />
-                    {jobConfig.config.process[0].train.do_guidance_loss && (
-                      <>
-                        <NumberInput
-                          label="Guidance Loss Target"
-                          docKey={'train.guidance_loss_target'}
-                          value={(jobConfig.config.process[0].train.guidance_loss_target as number) || 4.0}
-                          onChange={value => setJobConfig(value, 'config.process[0].train.guidance_loss_target')}
-                          placeholder="eg. 3.0"
-                          min={0}
-                        />
-                      </>
-                    )}
-                  </>
-                </FormGroup>
+                        }}
+                      />
+                      {jobConfig.config.process[0].train.do_guidance_loss && (
+                        <>
+                          <NumberInput
+                            label="Guidance Loss Target"
+                            docKey={'train.guidance_loss_target'}
+                            value={(jobConfig.config.process[0].train.guidance_loss_target as number) || 4.0}
+                            onChange={value => setJobConfig(value, 'config.process[0].train.guidance_loss_target')}
+                            placeholder="eg. 3.0"
+                            min={0}
+                          />
+                        </>
+                      )}
+                    </>
+                  </FormGroup>
+                )}
               </div>
             </div>
           </Card>
         </div>
         <div className={sampleOnly ? 'hidden' : ''}>
+          {!isLlmModel && (
           <Card
             title="Validation"
             toggled={!!validationConfig}
@@ -1531,6 +1569,7 @@ export default function SimpleJob({
               </>
             )}
           </Card>
+          )}
         </div>
         <div className={sampleOnly ? 'hidden' : ''}>
           <Card title="Advanced" collapsible>
@@ -2045,7 +2084,7 @@ export default function SimpleJob({
                           />
                         )}
                       </FormGroup>
-                      {!isAudioModel && !isVoiceDataset(dataset) && (
+                      {!isAudioModel && !isVoiceDataset(dataset) && !isLlmModel && (
                         <FormGroup label="Flipping" docKey={'datasets.flip'} className="mt-2">
                           <Checkbox
                             label={
@@ -2068,7 +2107,7 @@ export default function SimpleJob({
                         </FormGroup>
                       )}
                     </div>
-                    {!isAudioModel && !isVoiceDataset(dataset) && (
+                    {!isAudioModel && !isVoiceDataset(dataset) && !isLlmModel && (
                       <div>
                         <FormGroup label="Resolutions" className="pt-2">
                           <div className="grid grid-cols-2 gap-2">
@@ -2106,6 +2145,14 @@ export default function SimpleJob({
                   // automatically add the controls for a new dataset
                   const controls = modelArch?.controls ?? [];
                   newDataset.controls = controls;
+                  // arch dataset defaults (datasets[x].*) apply to added datasets too, not just at arch switch
+                  for (const key in modelArch?.defaults ?? {}) {
+                    const marker = 'datasets[x].';
+                    const idx = key.indexOf(marker);
+                    if (idx !== -1) {
+                      (newDataset as any)[key.slice(idx + marker.length)] = modelArch!.defaults![key][0];
+                    }
+                  }
                   setJobConfig([...jobConfig.config.process[0].datasets, newDataset], 'config.process[0].datasets');
                 }}
                 className="w-full px-4 py-2 bg-gray-700 hover:bg-gray-600 rounded-lg transition-colors"
@@ -2136,37 +2183,41 @@ export default function SimpleJob({
                   min={0}
                   required
                 />
-                <SelectInput
-                  label="Sampler"
-                  className="pt-2"
-                  value={jobConfig.config.process[0].sample.sampler}
-                  onChange={value => setJobConfig(value, 'config.process[0].sample.sampler')}
-                  options={[
-                    { value: 'flowmatch', label: 'FlowMatch' },
-                    { value: 'ddpm', label: 'DDPM' },
-                  ]}
-                />
-                <NumberInput
-                  label="Guidance Scale"
-                  value={jobConfig.config.process[0].sample.guidance_scale}
-                  onChange={value => setJobConfig(value, 'config.process[0].sample.guidance_scale')}
-                  placeholder="eg. 1.0"
-                  className="pt-2"
-                  min={0}
-                  required
-                />
-                <NumberInput
-                  label="Sample Steps"
-                  value={jobConfig.config.process[0].sample.sample_steps}
-                  onChange={value => setJobConfig(value, 'config.process[0].sample.sample_steps')}
-                  placeholder="eg. 1"
-                  className="pt-2"
-                  min={1}
-                  required
-                />
+                {!isLlmModel && (
+                  <>
+                    <SelectInput
+                      label="Sampler"
+                      className="pt-2"
+                      value={jobConfig.config.process[0].sample.sampler}
+                      onChange={value => setJobConfig(value, 'config.process[0].sample.sampler')}
+                      options={[
+                        { value: 'flowmatch', label: 'FlowMatch' },
+                        { value: 'ddpm', label: 'DDPM' },
+                      ]}
+                    />
+                    <NumberInput
+                      label="Guidance Scale"
+                      value={jobConfig.config.process[0].sample.guidance_scale}
+                      onChange={value => setJobConfig(value, 'config.process[0].sample.guidance_scale')}
+                      placeholder="eg. 1.0"
+                      className="pt-2"
+                      min={0}
+                      required
+                    />
+                    <NumberInput
+                      label="Sample Steps"
+                      value={jobConfig.config.process[0].sample.sample_steps}
+                      onChange={value => setJobConfig(value, 'config.process[0].sample.sample_steps')}
+                      placeholder="eg. 1"
+                      className="pt-2"
+                      min={1}
+                      required
+                    />
+                  </>
+                )}
               </div>
 
-              {!isAudioModel && (
+              {!isAudioModel && !isLlmModel && (
                 <div>
                   <NumberInput
                     label="Width"
@@ -2231,22 +2282,35 @@ export default function SimpleJob({
                 </div>
               )}
 
-              <div>
-                <NumberInput
-                  label="Seed"
-                  value={jobConfig.config.process[0].sample.seed}
-                  onChange={value => setJobConfig(value, 'config.process[0].sample.seed')}
-                  placeholder="eg. 0"
-                  min={0}
-                  required
-                />
-                <Checkbox
-                  label="Walk Seed"
-                  className="pt-4 pl-2"
-                  checked={jobConfig.config.process[0].sample.walk_seed}
-                  onChange={value => setJobConfig(value, 'config.process[0].sample.walk_seed')}
-                />
-              </div>
+              {!isLlmModel && (
+                <div>
+                  <NumberInput
+                    label="Seed"
+                    value={jobConfig.config.process[0].sample.seed}
+                    onChange={value => setJobConfig(value, 'config.process[0].sample.seed')}
+                    placeholder="eg. 0"
+                    min={0}
+                    required
+                  />
+                  {modelArch?.additionalSections?.includes('sample.duration') && (
+                    <NumberInput
+                      label="Duration (seconds)"
+                      value={jobConfig.config.process[0].sample.duration ?? 120}
+                      onChange={value => setJobConfig(value, 'config.process[0].sample.duration')}
+                      placeholder="eg. 120"
+                      className="pt-2"
+                      min={1}
+                      required
+                    />
+                  )}
+                  <Checkbox
+                    label="Walk Seed"
+                    className="pt-4 pl-2"
+                    checked={jobConfig.config.process[0].sample.walk_seed}
+                    onChange={value => setJobConfig(value, 'config.process[0].sample.walk_seed')}
+                  />
+                </div>
+              )}
               <div>
                 <FormGroup label="Advanced Sampling" className="pt-2">
                   <div>
@@ -2387,13 +2451,25 @@ export default function SimpleJob({
                             ))}
                           </>
                         ) : (
-                          <TextAreaInput
-                            label={`Prompt`}
-                            value={sample.prompt}
-                            onChange={value => setJobConfig(value, `config.process[0].sample.samples[${i}].prompt`)}
-                            placeholder="Enter prompt"
-                            required
-                          />
+                          <>
+                            {modelArch?.hasMultiLinePrompts ? (
+                              <TextAreaInput
+                                label={`Prompt`}
+                                value={sample.prompt}
+                                onChange={value => setJobConfig(value, `config.process[0].sample.samples[${i}].prompt`)}
+                                placeholder="Enter prompt"
+                                required
+                              />
+                            ) : (
+                              <TextInput
+                                label={`Prompt`}
+                                value={sample.prompt}
+                                onChange={value => setJobConfig(value, `config.process[0].sample.samples[${i}].prompt`)}
+                                placeholder={isLlmModel ? 'blank = LLM Prompt' : 'Enter prompt'}
+                                required={!isLlmModel}
+                              />
+                            )}
+                          </>
                         )}
 
                         {modelArch?.additionalSections?.includes('ideogram_4_prompt') && (
@@ -2422,7 +2498,7 @@ export default function SimpleJob({
                         )}
 
                         <div className="grid w-full lg:grid-flow-col lg:auto-cols-fr gap-4 mt-2">
-                          {!isAudioModel && (
+                          {!isAudioModel && !isLlmModel && (
                             <TextInput
                               label={`Width`}
                               value={sample.width ? `${sample.width}` : ''}
@@ -2451,7 +2527,7 @@ export default function SimpleJob({
                               placeholder={`${jobConfig.config.process[0].sample.width} (default)`}
                             />
                           )}
-                          {!isAudioModel && (
+                          {!isAudioModel && !isLlmModel && (
                             <TextInput
                               label={`Height`}
                               value={sample.height ? `${sample.height}` : ''}
@@ -2480,33 +2556,35 @@ export default function SimpleJob({
                               placeholder={`${jobConfig.config.process[0].sample.height} (default)`}
                             />
                           )}
-                          <TextInput
-                            label={`Seed`}
-                            value={sample.seed ? `${sample.seed}` : ''}
-                            onChange={value => {
-                              // remove any non-numeric characters
-                              value = value.replace(/\D/g, '');
-                              if (value === '') {
-                                // remove the key from the config if empty
-                                let newConfig = objectCopy(jobConfig);
-                                if (newConfig.config.process[0].sample.samples[i]) {
-                                  delete newConfig.config.process[0].sample.samples[i].seed;
-                                  setJobConfig(
-                                    newConfig.config.process[0].sample.samples,
-                                    'config.process[0].sample.samples',
-                                  );
-                                }
-                              } else {
-                                const intValue = parseInt(value);
-                                if (!isNaN(intValue)) {
-                                  setJobConfig(intValue, `config.process[0].sample.samples[${i}].seed`);
+                          {!isLlmModel && (
+                            <TextInput
+                              label={`Seed`}
+                              value={sample.seed ? `${sample.seed}` : ''}
+                              onChange={value => {
+                                // remove any non-numeric characters
+                                value = value.replace(/\D/g, '');
+                                if (value === '') {
+                                  // remove the key from the config if empty
+                                  let newConfig = objectCopy(jobConfig);
+                                  if (newConfig.config.process[0].sample.samples[i]) {
+                                    delete newConfig.config.process[0].sample.samples[i].seed;
+                                    setJobConfig(
+                                      newConfig.config.process[0].sample.samples,
+                                      'config.process[0].sample.samples',
+                                    );
+                                  }
                                 } else {
-                                  console.warn('Invalid seed value:', value);
+                                  const intValue = parseInt(value);
+                                  if (!isNaN(intValue)) {
+                                    setJobConfig(intValue, `config.process[0].sample.samples[${i}].seed`);
+                                  } else {
+                                    console.warn('Invalid seed value:', value);
+                                  }
                                 }
-                              }
-                            }}
-                            placeholder={`${jobConfig.config.process[0].sample.walk_seed ? jobConfig.config.process[0].sample.seed + i : jobConfig.config.process[0].sample.seed} (default)`}
-                          />
+                              }}
+                              placeholder={`${jobConfig.config.process[0].sample.walk_seed ? jobConfig.config.process[0].sample.seed + i : jobConfig.config.process[0].sample.seed} (default)`}
+                            />
+                          )}
                           <TextInput
                             label={`LoRA Scale`}
                             value={sample.network_multiplier ? `${sample.network_multiplier}` : ''}
@@ -2559,6 +2637,8 @@ export default function SimpleJob({
                       {modelArch?.additionalSections?.includes('sample.ctrl_img') && (
                         <SampleControlImage
                           className="mt-6 ml-4"
+                          instruction={isLlmModel ? 'Add Media' : undefined}
+                          allowAudio={isLlmModel}
                           src={sample.ctrl_img}
                           onNewImageSelected={imagePath => {
                             if (!imagePath) {

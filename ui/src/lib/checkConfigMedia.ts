@@ -3,7 +3,7 @@ import os from 'os';
 import path from 'path';
 import { execFile } from 'child_process';
 import { promisify } from 'util';
-import { modelArchs } from '@/app/jobs/new/options';
+import { listModelArchMeta } from '@/server/extensionUi';
 import { audioExtensions, imgExtensions, videoExtensions } from '@/utils/basic';
 
 const execFileAsync = promisify(execFile);
@@ -27,9 +27,10 @@ const MAX_VIDEO_FRAMES = 4;
 const MAX_IMAGE_BYTES = 1_500_000;
 
 export function getModelFamily(archOrProcessType: string): ModelFamily {
+  const archs = listModelArchMeta();
   const arch =
-    modelArchs.find(a => a.name === archOrProcessType) ??
-    modelArchs.find(a => archOrProcessType.includes(a.name));
+    archs.find(a => a.name === archOrProcessType) ??
+    archs.find(a => archOrProcessType.includes(a.name));
 
   if (arch?.group === 'audio') return 'audio';
   if (arch?.group === 'video' || arch?.isVideoModel) return 'video';

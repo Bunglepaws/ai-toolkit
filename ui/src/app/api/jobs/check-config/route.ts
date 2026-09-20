@@ -15,7 +15,7 @@ import {
   collectDatasetImages,
   type MediaItem,
 } from '@/lib/checkConfigMedia';
-import { modelArchs } from '@/app/jobs/new/options';
+import { listModelArchMeta } from '@/server/extensionUi';
 
 const execAsync = promisify(exec);
 
@@ -59,7 +59,7 @@ async function collectSystemStats(): Promise<Record<string, unknown>> {
 export const runtime = 'nodejs';
 
 function buildWebSearchQuery(processType: string, jobConfig: any): string {
-  const arch = modelArchs.find(a => a.name === processType);
+  const arch = listModelArchMeta().find(a => a.name === processType);
   const modelLabel = arch?.label ?? processType;
 
   const process0 = jobConfig?.config?.process?.[0] ?? {};

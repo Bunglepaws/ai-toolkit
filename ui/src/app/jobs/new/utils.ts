@@ -1,5 +1,5 @@
 import { GroupedSelectOption, JobConfig, SelectOption } from '@/types';
-import { modelArchs, ModelArch } from './options';
+import { ModelArch } from './options';
 import { objectCopy } from '@/utils/basic';
 import { frameCountToDuration } from '@/helpers/videoFrames';
 
@@ -23,6 +23,7 @@ const expandDatasetDefaults = (
 };
 
 export const handleModelArchChange = (
+  modelArchs: ModelArch[],
   currentArchName: string,
   newArchName: string,
   jobConfig: JobConfig,

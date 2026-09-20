@@ -457,6 +457,7 @@ class AceStep15Model(BaseAudioModel):
                 language=language,
                 guidance_scale=guidance,
                 context_latents=lm_context,
+                step_callback=lambda i, n, latents: self._emit_sample_step(latents, i, n),
             )
         finally:
             if using_turbo:
