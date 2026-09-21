@@ -720,21 +720,19 @@ class BaseModel:
                         # text-generating models take the prompt and media directly
                         conditional_embeds = None
                         unconditional_embeds = None
-                    elif self.sample_prompts_cache is not None:
+                    elif self.sample_prompts_cache is not None and i < len(self.sample_prompts_cache):
                         # The cache is indexed by position and must line up with image_configs.
-                        # If it's short (e.g. a re-cache failed after the text encoder was
-                        # unloaded, or prompts were edited mid-run), fall back to live encoding
-                        # rather than raising IndexError and aborting the whole sample batch.
-                        use_cache = self.sample_prompts_cache is not None and i < len(self.sample_prompts_cache)
-                        if self.sample_prompts_cache is not None and not use_cache:
+                        conditional_embeds = self.sample_prompts_cache[i]['conditional'].to(self.device_torch, dtype=self.torch_dtype)
+                        unconditional_embeds = self.sample_prompts_cache[i]['unconditional'].to(self.device_torch, dtype=self.torch_dtype)
+                    else:
+                        # If the cache is short (e.g. a re-cache failed after the text
+                        # encoder was unloaded, or prompts were edited mid-run), fall
+                        # back to live encoding rather than raising IndexError.
+                        if self.sample_prompts_cache is not None:
                             print(
                                 f"Warning: sample prompt cache missing entry {i} "
                                 f"(have {len(self.sample_prompts_cache)}); encoding this prompt live."
                             )
-                        if use_cache:
-                        conditional_embeds = self.sample_prompts_cache[i]['conditional'].to(self.device_torch, dtype=self.torch_dtype)
-                        unconditional_embeds = self.sample_prompts_cache[i]['unconditional'].to(self.device_torch, dtype=self.torch_dtype)
-                    else:
                         # Live encoding needs a real text encoder. If it was already
                         # unloaded there is nothing to fall back to, so say why instead
                         # of letting the model's encoder trip over the stub with a
