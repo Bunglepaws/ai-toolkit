@@ -68,7 +68,7 @@ export default function UniversalTable({
 
                 const extra_row = afterRow ? afterRow(row, index) : null;
                 return (
-                  <React.Fragment key={index}>
+                  <React.Fragment key={row.id ?? index}>
                     <tr
                       className={classNames(rowClass, 'border-b border-gray-700 hover:bg-gray-700', extraClass)}
                       {...restExtra}
