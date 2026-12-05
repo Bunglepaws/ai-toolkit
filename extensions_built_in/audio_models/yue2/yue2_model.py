@@ -794,7 +794,8 @@ class YuE2AudioModel(BaseAudioModel):
         finally:
             render_bar.close()
         audio = pipeline.decode(latents)  # [1, 2, samples]
-        return audio.cpu()
+        # We squeeze the batch dim so save_image / torchaudio get [channels, samples].
+        return audio[0].cpu()
 
     # ------------------------------------------------------------------
     # LoRA key layout: transformer.nar.* -> diffusion_model.*, transformer.ar.* -> text_encoders.*

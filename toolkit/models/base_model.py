@@ -562,424 +562,438 @@ class BaseModel:
         # save current seed state for training
         rng_state = torch.get_rng_state()
         cuda_rng_state = torch.cuda.get_rng_state() if torch.cuda.is_available() else None
+        unwrap_step_hooks = lambda: None
+        start_multiplier = getattr(network, "multiplier", 1.0)
 
-        self._validate_sample_config(image_configs)
+        try:
+            self._validate_sample_config(image_configs)
 
-        if pipeline is None:
-            pipeline = self.get_generation_pipeline()
-            try:
-                pipeline.set_progress_bar_config(disable=True)
-            except:
-                pass
+            if pipeline is None:
+                pipeline = self.get_generation_pipeline()
+                try:
+                    pipeline.set_progress_bar_config(disable=True)
+                except:
+                    pass
 
-        unwrap_step_hooks = self._install_sample_step_hooks(pipeline)
+            unwrap_step_hooks = self._install_sample_step_hooks(pipeline)
 
-        start_multiplier = 1.0
-        if network is not None:
-            start_multiplier = network.multiplier
+            start_multiplier = 1.0
+            if network is not None:
+                start_multiplier = network.multiplier
 
-        # pipeline.to(self.device_torch)
+            # pipeline.to(self.device_torch)
 
-        self._before_generate_images_loop(pipeline, image_configs)
+            self._before_generate_images_loop(pipeline, image_configs)
 
-        with network:
-            with torch.no_grad():
-                if network is not None:
-                    assert network.is_active
-
-                # One bar unit per denoise step (plus one for the decode) rather
-                # than per sample. A sample can be a 124-frame video that takes
-                # a quarter of an hour, and a bar that sits at 0/4 that whole time
-                # is indistinguishable from a hung job -- which is exactly how it
-                # has been read. Models opt in by calling self.sample_step_callback
-                # (see minimax_h3); for any that don't, the bar still steps once
-                # per finished sample because the boundary update below is
-                # unconditional.
-                sample_units = [
-                    max(1, int(getattr(c, 'num_inference_steps', 1) or 1)) + 1
-                    for c in image_configs
-                ]
-                progress = tqdm(
-                    total=sum(sample_units), desc="Generating Samples", leave=True, position=0
-                )
-
-                # samples land in <job folder>/samples; the preview belongs beside
-                # them, in the job folder itself, not mixed in with real outputs
-                preview_folder = None
-                if image_configs and image_configs[0].output_folder:
-                    preview_folder = os.path.dirname(image_configs[0].output_folder)
-                previewer = SamplePreviewWriter(
-                    getattr(self, 'arch', None), preview_folder, print_fn=print_acc
-                )
-
-                for i in range(len(image_configs)):
-                    self.maybe_stop()
-                    gen_config = image_configs[i]
-
-                    units_done = sum(sample_units[:i])
-
-                    def _sample_step_callback(step, total, latents_fn=None, _i=i, _base=units_done):
-                        # Checked every denoise step (not just once per image like
-                        # maybe_stop above) so a skip lands within one step of being
-                        # requested, not after the clip currently rendering finishes.
-                        self.maybe_skip_sample()
-
-                        # Never let a model's own count push the bar past this
-                        # sample's share: the boundary update owns that.
-                        share = sample_units[_i]
-                        target = _base + min(int(step), share)
-                        if target > progress.n:
-                            progress.update(target - progress.n)
-                        progress.set_postfix_str(f"sample {_i + 1}/{len(image_configs)} step {step}/{total}")
-
-                        if previewer.enabled and latents_fn is not None:
-                            previewer.write(latents_fn(), _i, len(image_configs), step, total)
-
-                    self.sample_step_callback = _sample_step_callback
-
-                    extra = {}
-                    validation_image = None
-                    if self.adapter is not None and gen_config.adapter_image_path is not None:
-                        validation_image = Image.open(gen_config.adapter_image_path)
-                        if ".inpaint." not in gen_config.adapter_image_path:
-                            validation_image = validation_image.convert("RGB")
-                        else:
-                            # make sure it has an alpha
-                            if validation_image.mode != "RGBA":
-                                raise ValueError("Inpainting images must have an alpha channel")
-                        if isinstance(self.adapter, T2IAdapter):
-                            # not sure why this is double??
-                            validation_image = validation_image.resize(
-                                (gen_config.width * 2, gen_config.height * 2))
-                            extra['image'] = validation_image
-                            extra['adapter_conditioning_scale'] = gen_config.adapter_conditioning_scale
-                        if isinstance(self.adapter, ControlNetModel):
-                            validation_image = validation_image.resize(
-                                (gen_config.width, gen_config.height))
-                            extra['image'] = validation_image
-                            extra['controlnet_conditioning_scale'] = gen_config.adapter_conditioning_scale
-                        if isinstance(self.adapter, CustomAdapter) and self.adapter.control_lora is not None:
-                            validation_image = validation_image.resize((gen_config.width, gen_config.height))
-                            extra['control_image'] = validation_image
-                            extra['control_image_idx'] = gen_config.ctrl_idx
-                        if isinstance(self.adapter, IPAdapter) or isinstance(self.adapter, ClipVisionAdapter):
-                            transform = transforms.Compose([
-                                transforms.ToTensor(),
-                            ])
-                            validation_image = transform(validation_image)
-                        if isinstance(self.adapter, CustomAdapter):
-                            # todo allow loading multiple
-                            transform = transforms.Compose([
-                                transforms.ToTensor(),
-                            ])
-                            validation_image = transform(validation_image)
-                            self.adapter.num_images = 1
-                        if isinstance(self.adapter, ReferenceAdapter):
-                            # need -1 to 1
-                            validation_image = transforms.ToTensor()(validation_image)
-                            validation_image = validation_image * 2.0 - 1.0
-                            validation_image = validation_image.unsqueeze(0)
-                            self.adapter.set_reference_images(validation_image)
-
+            with network:
+                with torch.no_grad():
                     if network is not None:
-                        network.multiplier = gen_config.network_multiplier
-                    self._sample_step_index = 0
-                    torch.manual_seed(gen_config.seed)
-                    torch.cuda.manual_seed(gen_config.seed)
+                        assert network.is_active
 
-                    generator = torch.manual_seed(gen_config.seed)
-
-                    if self.adapter is not None and isinstance(self.adapter, ClipVisionAdapter) \
-                            and gen_config.adapter_image_path is not None:
-                        # run through the adapter to saturate the embeds
-                        conditional_clip_embeds = self.adapter.get_clip_image_embeds_from_tensors(
-                            validation_image)
-                        self.adapter(conditional_clip_embeds)
-
-                    if self.adapter is not None and isinstance(self.adapter, CustomAdapter):
-                        # handle condition the prompts
-                        gen_config.prompt = self.adapter.condition_prompt(
-                            gen_config.prompt,
-                            is_unconditional=False,
-                        )
-                        gen_config.prompt_2 = gen_config.prompt
-                        gen_config.negative_prompt = self.adapter.condition_prompt(
-                            gen_config.negative_prompt,
-                            is_unconditional=True,
-                        )
-                        gen_config.negative_prompt_2 = gen_config.negative_prompt
-
-                    if self.adapter is not None and isinstance(self.adapter, CustomAdapter) and validation_image is not None:
-                        self.adapter.trigger_pre_te(
-                            tensors_0_1=validation_image,
-                            is_training=False,
-                            has_been_preprocessed=False,
-                            quad_count=4
-                        )
-
-                    if self.is_llm:
-                        # text-generating models take the prompt and media directly
-                        conditional_embeds = None
-                        unconditional_embeds = None
-                    elif self.sample_prompts_cache is not None and i < len(self.sample_prompts_cache):
-                        # The cache is indexed by position and must line up with image_configs.
-                        conditional_embeds = self.sample_prompts_cache[i]['conditional'].to(self.device_torch, dtype=self.torch_dtype)
-                        unconditional_embeds = self.sample_prompts_cache[i]['unconditional'].to(self.device_torch, dtype=self.torch_dtype)
-                    else:
-                        # If the cache is short (e.g. a re-cache failed after the text
-                        # encoder was unloaded, or prompts were edited mid-run), fall
-                        # back to live encoding rather than raising IndexError.
-                        if self.sample_prompts_cache is not None:
-                            print(
-                                f"Warning: sample prompt cache missing entry {i} "
-                                f"(have {len(self.sample_prompts_cache)}); encoding this prompt live."
-                            )
-                        # Live encoding needs a real text encoder. If it was already
-                        # unloaded there is nothing to fall back to, so say why instead
-                        # of letting the model's encoder trip over the stub with a
-                        # bare "'FakeTextEncoder' object has no attribute 'model'".
-                        from toolkit.unloader import FakeTextEncoder
-                        _te = getattr(self, 'text_encoder', None)
-                        _te_list = _te if isinstance(_te, list) else [_te]
-                        if any(isinstance(t, FakeTextEncoder) for t in _te_list):
-                            raise RuntimeError(
-                                f"Cannot encode sample prompt {i}: the text encoder has been "
-                                "unloaded (cache_text_embeddings) and this prompt has no cached "
-                                "embeds. Restart the job to re-cache the sample prompts."
-                            )
-                        ctrl_img = None
-                        has_control_images = False
-                        if gen_config.ctrl_img is not None or gen_config.ctrl_img_1 is not None or gen_config.ctrl_img_2 is not None or gen_config.ctrl_img_3 is not None:
-                            has_control_images = True
-                        # load the control image if out model uses it in text encoding
-                        if has_control_images and self.encode_control_in_text_embeddings:
-                            ctrl_img_list = []
-                    
-                            if gen_config.ctrl_img is not None and os.path.splitext(str(gen_config.ctrl_img))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
-                                # control VIDEO: pass the path through; models with
-                                # supports_video_control_images handle it in get_prompt_embeds
-                                ctrl_img_list.append(str(gen_config.ctrl_img))
-                            elif gen_config.ctrl_img is not None:
-                                ctrl_img = Image.open(gen_config.ctrl_img).convert("RGB")
-                                # convert to 0 to 1 tensor
-                                ctrl_img = (
-                                    TF.to_tensor(ctrl_img)
-                                    .unsqueeze(0)
-                                    .to(self.device_torch, dtype=self.torch_dtype)
-                                )
-                                ctrl_img_list.append(ctrl_img)
-                            
-                            if gen_config.ctrl_img_1 is not None and os.path.splitext(str(gen_config.ctrl_img_1))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
-                                # control VIDEO: pass the path through; models with
-                                # supports_video_control_images handle it in get_prompt_embeds
-                                ctrl_img_list.append(str(gen_config.ctrl_img_1))
-                            elif gen_config.ctrl_img_1 is not None:
-                                ctrl_img_1 = Image.open(gen_config.ctrl_img_1).convert("RGB")
-                                # convert to 0 to 1 tensor
-                                ctrl_img_1 = (
-                                    TF.to_tensor(ctrl_img_1)
-                                    .unsqueeze(0)
-                                    .to(self.device_torch, dtype=self.torch_dtype)
-                                )
-                                ctrl_img_list.append(ctrl_img_1)
-                            if gen_config.ctrl_img_2 is not None and os.path.splitext(str(gen_config.ctrl_img_2))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
-                                # control VIDEO: pass the path through; models with
-                                # supports_video_control_images handle it in get_prompt_embeds
-                                ctrl_img_list.append(str(gen_config.ctrl_img_2))
-                            elif gen_config.ctrl_img_2 is not None:
-                                ctrl_img_2 = Image.open(gen_config.ctrl_img_2).convert("RGB")
-                                # convert to 0 to 1 tensor
-                                ctrl_img_2 = (
-                                    TF.to_tensor(ctrl_img_2)
-                                    .unsqueeze(0)
-                                    .to(self.device_torch, dtype=self.torch_dtype)
-                                )
-                                ctrl_img_list.append(ctrl_img_2)
-                            if gen_config.ctrl_img_3 is not None and os.path.splitext(str(gen_config.ctrl_img_3))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
-                                # control VIDEO: pass the path through; models with
-                                # supports_video_control_images handle it in get_prompt_embeds
-                                ctrl_img_list.append(str(gen_config.ctrl_img_3))
-                            elif gen_config.ctrl_img_3 is not None:
-                                ctrl_img_3 = Image.open(gen_config.ctrl_img_3).convert("RGB")
-                                # convert to 0 to 1 tensor
-                                ctrl_img_3 = (
-                                    TF.to_tensor(ctrl_img_3)
-                                    .unsqueeze(0)
-                                    .to(self.device_torch, dtype=self.torch_dtype)
-                                )
-                                ctrl_img_list.append(ctrl_img_3)
-                            
-                            if self.has_multiple_control_images:
-                                ctrl_img = ctrl_img_list
-                            else:
-                                ctrl_img = ctrl_img_list[0] if len(ctrl_img_list) > 0 else None
-                        # encode the prompt ourselves so we can do fun stuff with embeddings
-                        self.prepare_sample_prompt_context(gen_config)
-                        if isinstance(self.adapter, CustomAdapter):
-                            self.adapter.is_unconditional_run = False
-                        conditional_embeds = self.encode_prompt(
-                            gen_config.prompt,
-                            gen_config.prompt_2,
-                            force_all=True,
-                            control_images=ctrl_img,
-                            target_size=(gen_config.width, gen_config.height),
-                        )
-
-                        if isinstance(self.adapter, CustomAdapter):
-                            self.adapter.is_unconditional_run = True
-                        unconditional_embeds = self.encode_prompt(
-                            gen_config.negative_prompt,
-                            gen_config.negative_prompt_2,
-                            force_all=True,
-                            control_images=ctrl_img,
-                            target_size=(gen_config.width, gen_config.height),
-                        )
-                        if isinstance(self.adapter, CustomAdapter):
-                            self.adapter.is_unconditional_run = False
-
-                    # allow any manipulations to take place to embeddings
-                    gen_config.post_process_embeddings(
-                        conditional_embeds,
-                        unconditional_embeds,
+                    # One bar unit per denoise step (plus one for the decode) rather
+                    # than per sample. A sample can be a 124-frame video that takes
+                    # a quarter of an hour, and a bar that sits at 0/4 that whole time
+                    # is indistinguishable from a hung job -- which is exactly how it
+                    # has been read. Models opt in by calling self.sample_step_callback
+                    # (see minimax_h3); for any that don't, the bar still steps once
+                    # per finished sample because the boundary update below is
+                    # unconditional.
+                    sample_units = [
+                        max(1, int(getattr(c, 'num_inference_steps', 1) or 1)) + 1
+                        for c in image_configs
+                    ]
+                    progress = tqdm(
+                        total=sum(sample_units), desc="Generating Samples", leave=True, position=0
                     )
 
-                    if self.decorator is not None:
-                        # apply the decorator to the embeddings
-                        conditional_embeds.text_embeds = self.decorator(
-                            conditional_embeds.text_embeds)
-                        unconditional_embeds.text_embeds = self.decorator(
-                            unconditional_embeds.text_embeds, is_unconditional=True)
+                    # samples land in <job folder>/samples; the preview belongs beside
+                    # them, in the job folder itself, not mixed in with real outputs
+                    preview_folder = None
+                    if image_configs and image_configs[0].output_folder:
+                        preview_folder = os.path.dirname(image_configs[0].output_folder)
+                    previewer = SamplePreviewWriter(
+                        getattr(self, 'arch', None), preview_folder, print_fn=print_acc
+                    )
 
-                    if self.adapter is not None and isinstance(self.adapter, IPAdapter) \
-                            and gen_config.adapter_image_path is not None:
-                        # apply the image projection
-                        conditional_clip_embeds = self.adapter.get_clip_image_embeds_from_tensors(
-                            validation_image)
-                        unconditional_clip_embeds = self.adapter.get_clip_image_embeds_from_tensors(validation_image,
-                                                                                                    True)
-                        conditional_embeds = self.adapter(
-                            conditional_embeds, conditional_clip_embeds, is_unconditional=False)
-                        unconditional_embeds = self.adapter(
-                            unconditional_embeds, unconditional_clip_embeds, is_unconditional=True)
+                    for i in range(len(image_configs)):
+                        self.maybe_stop()
+                        gen_config = image_configs[i]
 
-                    if self.adapter is not None and isinstance(self.adapter, CustomAdapter):
-                        conditional_embeds = self.adapter.condition_encoded_embeds(
-                            tensors_0_1=validation_image,
-                            prompt_embeds=conditional_embeds,
-                            is_training=False,
-                            has_been_preprocessed=False,
-                            is_generating_samples=True,
-                        )
-                        unconditional_embeds = self.adapter.condition_encoded_embeds(
-                            tensors_0_1=validation_image,
-                            prompt_embeds=unconditional_embeds,
-                            is_training=False,
-                            has_been_preprocessed=False,
-                            is_unconditional=True,
-                            is_generating_samples=True,
-                        )
+                        units_done = sum(sample_units[:i])
 
-                    if self.adapter is not None and isinstance(self.adapter, CustomAdapter) and len(
-                            gen_config.extra_values) > 0:
-                        extra_values = torch.tensor([gen_config.extra_values], device=self.device_torch,
-                                                    dtype=self.torch_dtype)
-                        # apply extra values to the embeddings
-                        self.adapter.add_extra_values(
-                            extra_values, is_unconditional=False)
-                        self.adapter.add_extra_values(torch.zeros_like(
-                            extra_values), is_unconditional=True)
-                        pass  # todo remove, for debugging
+                        def _sample_step_callback(step, total, latents_fn=None, _i=i, _base=units_done):
+                            # Checked every denoise step (not just once per image like
+                            # maybe_stop above) so a skip lands within one step of being
+                            # requested, not after the clip currently rendering finishes.
+                            self.maybe_skip_sample()
 
-                    if self.refiner_unet is not None and gen_config.refiner_start_at < 1.0:
-                        # if we have a refiner loaded, set the denoising end at the refiner start
-                        extra['denoising_end'] = gen_config.refiner_start_at
-                        extra['output_type'] = 'latent'
-                        if not self.is_xl:
-                            raise ValueError(
-                                "Refiner is only supported for XL models")
+                            # Never let a model's own count push the bar past this
+                            # sample's share: the boundary update owns that.
+                            share = sample_units[_i]
+                            target = _base + min(int(step), share)
+                            if target > progress.n:
+                                progress.update(target - progress.n)
+                            progress.set_postfix_str(f"sample {_i + 1}/{len(image_configs)} step {step}/{total}")
 
-                    if conditional_embeds is not None:
-                        conditional_embeds = conditional_embeds.to(
-                            self.device_torch, dtype=self.unet.dtype)
-                    if unconditional_embeds is not None:
-                        unconditional_embeds = unconditional_embeds.to(
-                            self.device_torch, dtype=self.unet.dtype)
+                            if previewer.enabled and latents_fn is not None:
+                                previewer.write(latents_fn(), _i, len(image_configs), step, total)
 
-                    try:
-                        img = self.generate_single_image(
-                            pipeline,
-                            gen_config,
+                        self.sample_step_callback = _sample_step_callback
+
+                        extra = {}
+                        validation_image = None
+                        if self.adapter is not None and gen_config.adapter_image_path is not None:
+                            validation_image = Image.open(gen_config.adapter_image_path)
+                            if ".inpaint." not in gen_config.adapter_image_path:
+                                validation_image = validation_image.convert("RGB")
+                            else:
+                                # make sure it has an alpha
+                                if validation_image.mode != "RGBA":
+                                    raise ValueError("Inpainting images must have an alpha channel")
+                            if isinstance(self.adapter, T2IAdapter):
+                                # not sure why this is double??
+                                validation_image = validation_image.resize(
+                                    (gen_config.width * 2, gen_config.height * 2))
+                                extra['image'] = validation_image
+                                extra['adapter_conditioning_scale'] = gen_config.adapter_conditioning_scale
+                            if isinstance(self.adapter, ControlNetModel):
+                                validation_image = validation_image.resize(
+                                    (gen_config.width, gen_config.height))
+                                extra['image'] = validation_image
+                                extra['controlnet_conditioning_scale'] = gen_config.adapter_conditioning_scale
+                            if isinstance(self.adapter, CustomAdapter) and self.adapter.control_lora is not None:
+                                validation_image = validation_image.resize((gen_config.width, gen_config.height))
+                                extra['control_image'] = validation_image
+                                extra['control_image_idx'] = gen_config.ctrl_idx
+                            if isinstance(self.adapter, IPAdapter) or isinstance(self.adapter, ClipVisionAdapter):
+                                transform = transforms.Compose([
+                                    transforms.ToTensor(),
+                                ])
+                                validation_image = transform(validation_image)
+                            if isinstance(self.adapter, CustomAdapter):
+                                # todo allow loading multiple
+                                transform = transforms.Compose([
+                                    transforms.ToTensor(),
+                                ])
+                                validation_image = transform(validation_image)
+                                self.adapter.num_images = 1
+                            if isinstance(self.adapter, ReferenceAdapter):
+                                # need -1 to 1
+                                validation_image = transforms.ToTensor()(validation_image)
+                                validation_image = validation_image * 2.0 - 1.0
+                                validation_image = validation_image.unsqueeze(0)
+                                self.adapter.set_reference_images(validation_image)
+
+                        if network is not None:
+                            network.multiplier = gen_config.network_multiplier
+                        self._sample_step_index = 0
+                        torch.manual_seed(gen_config.seed)
+                        torch.cuda.manual_seed(gen_config.seed)
+
+                        generator = torch.manual_seed(gen_config.seed)
+
+                        if self.adapter is not None and isinstance(self.adapter, ClipVisionAdapter) \
+                                and gen_config.adapter_image_path is not None:
+                            # run through the adapter to saturate the embeds
+                            conditional_clip_embeds = self.adapter.get_clip_image_embeds_from_tensors(
+                                validation_image)
+                            self.adapter(conditional_clip_embeds)
+
+                        if self.adapter is not None and isinstance(self.adapter, CustomAdapter):
+                            # handle condition the prompts
+                            gen_config.prompt = self.adapter.condition_prompt(
+                                gen_config.prompt,
+                                is_unconditional=False,
+                            )
+                            gen_config.prompt_2 = gen_config.prompt
+                            gen_config.negative_prompt = self.adapter.condition_prompt(
+                                gen_config.negative_prompt,
+                                is_unconditional=True,
+                            )
+                            gen_config.negative_prompt_2 = gen_config.negative_prompt
+
+                        if self.adapter is not None and isinstance(self.adapter, CustomAdapter) and validation_image is not None:
+                            self.adapter.trigger_pre_te(
+                                tensors_0_1=validation_image,
+                                is_training=False,
+                                has_been_preprocessed=False,
+                                quad_count=4
+                            )
+
+                        if self.is_llm:
+                            # text-generating models take the prompt and media directly
+                            conditional_embeds = None
+                            unconditional_embeds = None
+                        elif self.sample_prompts_cache is not None and i < len(self.sample_prompts_cache):
+                            # The cache is indexed by position and must line up with image_configs.
+                            conditional_embeds = self.sample_prompts_cache[i]['conditional'].to(self.device_torch, dtype=self.torch_dtype)
+                            unconditional_embeds = self.sample_prompts_cache[i]['unconditional'].to(self.device_torch, dtype=self.torch_dtype)
+                        else:
+                            # If the cache is short (e.g. a re-cache failed after the text
+                            # encoder was unloaded, or prompts were edited mid-run), fall
+                            # back to live encoding rather than raising IndexError.
+                            if self.sample_prompts_cache is not None:
+                                print(
+                                    f"Warning: sample prompt cache missing entry {i} "
+                                    f"(have {len(self.sample_prompts_cache)}); encoding this prompt live."
+                                )
+                            # Live encoding needs a real text encoder. If it was already
+                            # unloaded there is nothing to fall back to, so say why instead
+                            # of letting the model's encoder trip over the stub with a
+                            # bare "'FakeTextEncoder' object has no attribute 'model'".
+                            from toolkit.unloader import FakeTextEncoder
+                            _te = getattr(self, 'text_encoder', None)
+                            _te_list = _te if isinstance(_te, list) else [_te]
+                            if any(isinstance(t, FakeTextEncoder) for t in _te_list):
+                                raise RuntimeError(
+                                    f"Cannot encode sample prompt {i}: the text encoder has been "
+                                    "unloaded (cache_text_embeddings) and this prompt has no cached "
+                                    "embeds. Restart the job to re-cache the sample prompts."
+                                )
+                            ctrl_img = None
+                            has_control_images = False
+                            if gen_config.ctrl_img is not None or gen_config.ctrl_img_1 is not None or gen_config.ctrl_img_2 is not None or gen_config.ctrl_img_3 is not None:
+                                has_control_images = True
+                            # load the control image if out model uses it in text encoding
+                            if has_control_images and self.encode_control_in_text_embeddings:
+                                ctrl_img_list = []
+                    
+                                if gen_config.ctrl_img is not None and os.path.splitext(str(gen_config.ctrl_img))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
+                                    # control VIDEO: pass the path through; models with
+                                    # supports_video_control_images handle it in get_prompt_embeds
+                                    ctrl_img_list.append(str(gen_config.ctrl_img))
+                                elif gen_config.ctrl_img is not None:
+                                    ctrl_img = Image.open(gen_config.ctrl_img).convert("RGB")
+                                    # convert to 0 to 1 tensor
+                                    ctrl_img = (
+                                        TF.to_tensor(ctrl_img)
+                                        .unsqueeze(0)
+                                        .to(self.device_torch, dtype=self.torch_dtype)
+                                    )
+                                    ctrl_img_list.append(ctrl_img)
+                            
+                                if gen_config.ctrl_img_1 is not None and os.path.splitext(str(gen_config.ctrl_img_1))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
+                                    # control VIDEO: pass the path through; models with
+                                    # supports_video_control_images handle it in get_prompt_embeds
+                                    ctrl_img_list.append(str(gen_config.ctrl_img_1))
+                                elif gen_config.ctrl_img_1 is not None:
+                                    ctrl_img_1 = Image.open(gen_config.ctrl_img_1).convert("RGB")
+                                    # convert to 0 to 1 tensor
+                                    ctrl_img_1 = (
+                                        TF.to_tensor(ctrl_img_1)
+                                        .unsqueeze(0)
+                                        .to(self.device_torch, dtype=self.torch_dtype)
+                                    )
+                                    ctrl_img_list.append(ctrl_img_1)
+                                if gen_config.ctrl_img_2 is not None and os.path.splitext(str(gen_config.ctrl_img_2))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
+                                    # control VIDEO: pass the path through; models with
+                                    # supports_video_control_images handle it in get_prompt_embeds
+                                    ctrl_img_list.append(str(gen_config.ctrl_img_2))
+                                elif gen_config.ctrl_img_2 is not None:
+                                    ctrl_img_2 = Image.open(gen_config.ctrl_img_2).convert("RGB")
+                                    # convert to 0 to 1 tensor
+                                    ctrl_img_2 = (
+                                        TF.to_tensor(ctrl_img_2)
+                                        .unsqueeze(0)
+                                        .to(self.device_torch, dtype=self.torch_dtype)
+                                    )
+                                    ctrl_img_list.append(ctrl_img_2)
+                                if gen_config.ctrl_img_3 is not None and os.path.splitext(str(gen_config.ctrl_img_3))[1].lower() in ['.mp4', '.avi', '.mov', '.webm', '.mkv', '.wmv', '.m4v', '.flv']:
+                                    # control VIDEO: pass the path through; models with
+                                    # supports_video_control_images handle it in get_prompt_embeds
+                                    ctrl_img_list.append(str(gen_config.ctrl_img_3))
+                                elif gen_config.ctrl_img_3 is not None:
+                                    ctrl_img_3 = Image.open(gen_config.ctrl_img_3).convert("RGB")
+                                    # convert to 0 to 1 tensor
+                                    ctrl_img_3 = (
+                                        TF.to_tensor(ctrl_img_3)
+                                        .unsqueeze(0)
+                                        .to(self.device_torch, dtype=self.torch_dtype)
+                                    )
+                                    ctrl_img_list.append(ctrl_img_3)
+                            
+                                if self.has_multiple_control_images:
+                                    ctrl_img = ctrl_img_list
+                                else:
+                                    ctrl_img = ctrl_img_list[0] if len(ctrl_img_list) > 0 else None
+                            # encode the prompt ourselves so we can do fun stuff with embeddings
+                            self.prepare_sample_prompt_context(gen_config)
+                            if isinstance(self.adapter, CustomAdapter):
+                                self.adapter.is_unconditional_run = False
+                            conditional_embeds = self.encode_prompt(
+                                gen_config.prompt,
+                                gen_config.prompt_2,
+                                force_all=True,
+                                control_images=ctrl_img,
+                                target_size=(gen_config.width, gen_config.height),
+                            )
+
+                            if isinstance(self.adapter, CustomAdapter):
+                                self.adapter.is_unconditional_run = True
+                            unconditional_embeds = self.encode_prompt(
+                                gen_config.negative_prompt,
+                                gen_config.negative_prompt_2,
+                                force_all=True,
+                                control_images=ctrl_img,
+                                target_size=(gen_config.width, gen_config.height),
+                            )
+                            if isinstance(self.adapter, CustomAdapter):
+                                self.adapter.is_unconditional_run = False
+
+                        # allow any manipulations to take place to embeddings
+                        gen_config.post_process_embeddings(
                             conditional_embeds,
                             unconditional_embeds,
-                            generator,
-                            extra,
                         )
-                    except SampleSkippedException:
-                        # abandon only this clip -- nothing to save or log -- and
-                        # move on to the next prompt in the batch. The bar still
-                        # squares up below so it does not read as stuck.
-                        self.print_and_status_update(
-                            f"Sample {i + 1}/{len(image_configs)} skipped by user"
-                        )
-                        flush()
-                    else:
-                        gen_config.save_image_atomic(img, i)
-                        gen_config.log_image(img, i)
-                        self._after_sample_image(i, len(image_configs))
-                        flush()
 
-                    # Square the bar up at the sample boundary whatever the model
-                    # did or didn't report, so the total is always honest.
-                    self.sample_step_callback = None
-                    boundary = sum(sample_units[:i + 1])
-                    if boundary > progress.n:
-                        progress.update(boundary - progress.n)
+                        if self.decorator is not None:
+                            # apply the decorator to the embeddings
+                            conditional_embeds.text_embeds = self.decorator(
+                                conditional_embeds.text_embeds)
+                            unconditional_embeds.text_embeds = self.decorator(
+                                unconditional_embeds.text_embeds, is_unconditional=True)
 
-                progress.close()
-                # a leftover clip would read as a live preview next time
-                previewer.cleanup()
+                        if self.adapter is not None and isinstance(self.adapter, IPAdapter) \
+                                and gen_config.adapter_image_path is not None:
+                            # apply the image projection
+                            conditional_clip_embeds = self.adapter.get_clip_image_embeds_from_tensors(
+                                validation_image)
+                            unconditional_clip_embeds = self.adapter.get_clip_image_embeds_from_tensors(validation_image,
+                                                                                                        True)
+                            conditional_embeds = self.adapter(
+                                conditional_embeds, conditional_clip_embeds, is_unconditional=False)
+                            unconditional_embeds = self.adapter(
+                                unconditional_embeds, unconditional_clip_embeds, is_unconditional=True)
 
-                if self.adapter is not None and isinstance(self.adapter, ReferenceAdapter):
-                    self.adapter.clear_memory()
+                        if self.adapter is not None and isinstance(self.adapter, CustomAdapter):
+                            conditional_embeds = self.adapter.condition_encoded_embeds(
+                                tensors_0_1=validation_image,
+                                prompt_embeds=conditional_embeds,
+                                is_training=False,
+                                has_been_preprocessed=False,
+                                is_generating_samples=True,
+                            )
+                            unconditional_embeds = self.adapter.condition_encoded_embeds(
+                                tensors_0_1=validation_image,
+                                prompt_embeds=unconditional_embeds,
+                                is_training=False,
+                                has_been_preprocessed=False,
+                                is_unconditional=True,
+                                is_generating_samples=True,
+                            )
 
-        self._after_generate_images_loop(pipeline)
-        unwrap_step_hooks()
-        # clear pipeline and cache to reduce vram usage
-        del pipeline
-        torch.cuda.empty_cache()
+                        if self.adapter is not None and isinstance(self.adapter, CustomAdapter) and len(
+                                gen_config.extra_values) > 0:
+                            extra_values = torch.tensor([gen_config.extra_values], device=self.device_torch,
+                                                        dtype=self.torch_dtype)
+                            # apply extra values to the embeddings
+                            self.adapter.add_extra_values(
+                                extra_values, is_unconditional=False)
+                            self.adapter.add_extra_values(torch.zeros_like(
+                                extra_values), is_unconditional=True)
+                            pass  # todo remove, for debugging
 
-        # restore training state
-        torch.set_rng_state(rng_state)
-        if cuda_rng_state is not None:
-            torch.cuda.set_rng_state(cuda_rng_state)
+                        if self.refiner_unet is not None and gen_config.refiner_start_at < 1.0:
+                            # if we have a refiner loaded, set the denoising end at the refiner start
+                            extra['denoising_end'] = gen_config.refiner_start_at
+                            extra['output_type'] = 'latent'
+                            if not self.is_xl:
+                                raise ValueError(
+                                    "Refiner is only supported for XL models")
 
-        self.restore_device_state()
-        self.print_and_status_update("Resuming training mode")
-        if network is not None:
-            network.train()
-            network.multiplier = start_multiplier
+                        if conditional_embeds is not None:
+                            conditional_embeds = conditional_embeds.to(
+                                self.device_torch, dtype=self.unet.dtype)
+                        if unconditional_embeds is not None:
+                            unconditional_embeds = unconditional_embeds.to(
+                                self.device_torch, dtype=self.unet.dtype)
 
-        self.unet.to(self.device_torch, dtype=self.torch_dtype)
-        if network.is_merged_in:
-            network.merge_out(merge_multiplier)
-        # self.tokenizer.to(original_device_dict['tokenizer'])
+                        try:
+                            img = self.generate_single_image(
+                                pipeline,
+                                gen_config,
+                                conditional_embeds,
+                                unconditional_embeds,
+                                generator,
+                                extra,
+                            )
+                        except SampleSkippedException:
+                            # abandon only this clip -- nothing to save or log -- and
+                            # move on to the next prompt in the batch. The bar still
+                            # squares up below so it does not read as stuck.
+                            self.print_and_status_update(
+                                f"Sample {i + 1}/{len(image_configs)} skipped by user"
+                            )
+                            flush()
+                        else:
+                            gen_config.save_image_atomic(img, i)
+                            gen_config.log_image(img, i)
+                            self._after_sample_image(i, len(image_configs))
+                            flush()
 
-        # refuse loras
-        if self.model_config.assistant_lora_path is not None:
-            print_acc("Loading assistant lora")
-            if self.invert_assistant_lora:
+                        # Square the bar up at the sample boundary whatever the model
+                        # did or didn't report, so the total is always honest.
+                        self.sample_step_callback = None
+                        boundary = sum(sample_units[:i + 1])
+                        if boundary > progress.n:
+                            progress.update(boundary - progress.n)
+
+                    progress.close()
+                    # a leftover clip would read as a live preview next time
+                    previewer.cleanup()
+
+                    if self.adapter is not None and isinstance(self.adapter, ReferenceAdapter):
+                        self.adapter.clear_memory()
+
+            self._after_generate_images_loop(pipeline)
+        finally:
+            try:
+                unwrap_step_hooks()
+            except Exception:
+                pass
+            try:
+                del pipeline
+            except Exception:
+                pass
+            try:
+                torch.cuda.empty_cache()
+            except Exception:
+                pass
+
+            # We unmerge first: a later restore step throwing used to leave LoRA
+            # baked in, so the next backward had no grad_fn.
+            if getattr(network, "is_merged_in", False):
+                network.merge_out(merge_multiplier)
+            if network is not None:
+                network.train()
+                network.multiplier = start_multiplier
+
+            torch.set_rng_state(rng_state)
+            if cuda_rng_state is not None:
+                torch.cuda.set_rng_state(cuda_rng_state)
+
+            self.restore_device_state()
+            self.print_and_status_update("Resuming training mode")
+
+            self.unet.to(self.device_torch, dtype=self.torch_dtype)
+            # self.tokenizer.to(original_device_dict['tokenizer'])
+
+            # refuse loras
+            if self.model_config.assistant_lora_path is not None:
+                print_acc("Loading assistant lora")
+                if self.invert_assistant_lora:
+                    self.assistant_lora.is_active = False
+                    # move weights off the device
+                    self.assistant_lora.force_to('cpu', self.torch_dtype)
+                else:
+                    self.assistant_lora.is_active = True
+
+            if self.model_config.inference_lora_path is not None:
+                print_acc("Unloading inference lora")
                 self.assistant_lora.is_active = False
                 # move weights off the device
                 self.assistant_lora.force_to('cpu', self.torch_dtype)
-            else:
-                self.assistant_lora.is_active = True
-
-        if self.model_config.inference_lora_path is not None:
-            print_acc("Unloading inference lora")
-            self.assistant_lora.is_active = False
-            # move weights off the device
-            self.assistant_lora.force_to('cpu', self.torch_dtype)
-        flush()
+            flush()
 
     def get_latent_noise(
             self,

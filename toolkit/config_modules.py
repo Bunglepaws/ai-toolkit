@@ -1655,8 +1655,14 @@ class GenerateImageConfig:
             # save audio file
             audio_path = self.get_image_path(count, max_count)
             audio = image.to('cpu').float()
+            if audio.dim() == 3:
+                # We drop the batch dim: VAE decode is [batch, channels, samples]
+                # and PyAV / torchaudio want [channels, samples].
+                audio = audio[0]
             if audio.dim() == 1:
                 audio = audio.unsqueeze(0)  # ensure [channels, samples]
+            if audio.dim() != 2:
+                raise ValueError(f"Expected audio with shape [channels, samples], got {tuple(audio.shape)}")
             if self.output_ext == 'mp3':
                 import av
                 import numpy as np
