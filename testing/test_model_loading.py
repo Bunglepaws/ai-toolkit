@@ -217,6 +217,10 @@ MODEL_TESTS = {
         "model": {"name_or_path": "Comfy-Org/YuE2/checkpoints/yue2_3b_int8_convrot.safetensors", "quantize": True, "qtype": "convrot8", "model_kwargs": {"sample_max_seconds": 15, "cot": "off"}},
         "sample": {"width": 512, "height": 512, "num_inference_steps": 16, "guidance_scale": 1.0, "seed": 42},
     },
+    "yue2_rs_ftw": {
+        "model": {"name_or_path": "goldhub/YuE2-RS-FTW-4.6B/comfyui/yue2_rs_ftw_4.6b_bf16.safetensors", "model_kwargs": {"sample_max_seconds": 15, "cot": "off", "adapt_towers": "ar"}},
+        "sample": {"width": 512, "height": 512, "num_inference_steps": 16, "guidance_scale": 1.0, "seed": 42},
+    },
     "f-lite": {
         "model": {"name_or_path": "Freepik/F-Lite", "quantize": True, "quantize_te": True},
         "sample": {"width": 512, "height": 512, "num_inference_steps": 25, "guidance_scale": 4.0, "seed": 42},

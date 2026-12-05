@@ -1,8 +1,11 @@
-"""YuE2 (m-a-p/YuE2-3B) for ai-toolkit.
+"""YuE2 (m-a-p/YuE2-3B and goldhub/YuE2-RS-FTW-4.6B) for ai-toolkit.
 
-Weights: the Comfy-Org all-in-one checkpoint (default ``checkpoints/yue2_3b_int8_convrot.safetensors``,
-shipped int8 convrot layers attached as-is; ``yue2_3b_bf16.safetensors`` also loads)
-resolved under MODELS_PATH in ComfyUI's folder layout and downloaded there when missing.
+Weights: a Comfy-Org all-in-one checkpoint. YuE2-3B defaults to
+``checkpoints/yue2_3b_int8_convrot.safetensors`` (shipped int8 convrot layers
+attached as-is; ``yue2_3b_bf16.safetensors`` also loads). YuE2-RS-FTW-4.6B
+defaults to goldhub's BF16 Comfy file (38 layers in both towers; the loader
+reads depth from the checkpoint so it cannot silently build 28).
+Resolved under MODELS_PATH in ComfyUI's folder layout and downloaded there when missing.
 The official audio -> semantic-token tokenizer is unreleased; training conditioning comes
 from the community head (MERT-v2-FullSong + classifier) in
 ``Mothersuperior/yue2-mothersuperior-realaudio-tokenizer-v4``. Its companion NAR adapter can
@@ -19,6 +22,8 @@ prefills the AR expert over ``prefix + tokens[window] + MUSIC_END`` and trains t
 flow loss on the real latents. With ``model_kwargs.ar_loss_weight`` > 0 the same prefill
 also trains the AR expert with next-token cross entropy over the codec tokens, so one LoRA
 network on both experts learns composition and rendering together.
+``model_kwargs.adapt_towers`` (``ar`` / ``nar`` / ``both``) selects which expert the LoRA
+wraps; 3B defaults to both, YuE2-RS-FTW-4.6B defaults to AR (style / voice).
 
 With ``model_kwargs.do_separation`` MelBandRoformer (toolkit/audio/melbandroformer) splits every song into
 vocals and instrumental at cache time; their codec tokens (and sheets) ride the latent cache next to the
@@ -76,8 +81,14 @@ def _variant_prompt(parsed: dict, variant: str):
     return parsed["style"], parsed["lyrics"]
 
 DEFAULT_CHECKPOINT = "Comfy-Org/YuE2/checkpoints/yue2_3b_int8_convrot.safetensors"
+RS_FTW_CHECKPOINT = "goldhub/YuE2-RS-FTW-4.6B/comfyui/yue2_rs_ftw_4.6b_bf16.safetensors"
 # community tokenizer files have no ComfyUI folder; they live under <MODELS_PATH>/ai_toolkit/
 AI_TOOLKIT_DIR = "ai_toolkit"
+ADAPT_TOWERS = {
+    "ar": ["YuE2AR"],
+    "nar": ["YuE2NAR"],
+    "both": ["YuE2AR", "YuE2NAR"],
+}
 
 
 def resolve_ai_toolkit_file(path: str, component: str) -> str:
@@ -189,13 +200,19 @@ class YuE2TextEncoder(torch.nn.Module):
 class YuE2AudioModel(BaseAudioModel):
     arch = "yue2"
     sample_rate = SAMPLE_RATE
+    default_checkpoint = DEFAULT_CHECKPOINT
+    default_adapt_towers = "both"
 
     def __init__(self, device, model_config, dtype="bf16", custom_pipeline=None, noise_scheduler=None, **kwargs):
         super().__init__(device, model_config, dtype, custom_pipeline, noise_scheduler, **kwargs)
         self.is_flow_matching = True
         self.is_transformer = True
-        self.target_lora_modules = ["YuE2AR", "YuE2NAR"]
         kw = self.model_config.model_kwargs
+        adapt = str(kw.get("adapt_towers", self.default_adapt_towers)).lower()
+        if adapt not in ADAPT_TOWERS:
+            raise ValueError(f"model_kwargs.adapt_towers must be one of {list(ADAPT_TOWERS)}")
+        self.adapt_towers = adapt
+        self.target_lora_modules = list(ADAPT_TOWERS[adapt])
         self.train_window_frames = int(kw.get("train_window_frames", 1500))
         self.ar_loss_weight = float(kw.get("ar_loss_weight", 1.0))
         # AR next-token loss always runs on the song from its start (lyric order); 0 = whole song
@@ -252,7 +269,7 @@ class YuE2AudioModel(BaseAudioModel):
     def load_model(self):
         dtype = self.torch_dtype
         device = self.device_torch
-        name_or_path = self.model_config.name_or_path or DEFAULT_CHECKPOINT
+        name_or_path = self.model_config.name_or_path or self.default_checkpoint
         ckpt_path = resolve_named_file(name_or_path, component="yue2 checkpoint")
         self.print_and_status_update(f"Loading YuE2 from {ckpt_path}")
         sd = load_file(ckpt_path)
@@ -801,3 +818,11 @@ class YuE2AudioModel(BaseAudioModel):
                 k = "transformer.ar." + k[len("text_encoders.") :]
             out[k] = v
         return out
+
+
+class YuE2RSFTWAudioModel(YuE2AudioModel):
+    """YuE2-3B grown to 38 layers (goldhub/YuE2-RS-FTW-4.6B). Same trainer, depth from the checkpoint."""
+
+    arch = "yue2_rs_ftw"
+    default_checkpoint = RS_FTW_CHECKPOINT
+    default_adapt_towers = "ar"

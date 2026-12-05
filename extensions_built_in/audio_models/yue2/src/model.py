@@ -1,6 +1,8 @@
 """YuE2 AR + NAR mixture-of-transformers backbone in the ComfyUI repack layout.
 
-Two 28-layer Qwen3-shaped experts share one architecture:
+Two Qwen3-shaped experts share one architecture; depth is read from the
+checkpoint (28 for YuE2-3B, 38 for YuE2-RS-FTW-4.6B). Older loaders that
+always built 28 layers silently dropped the extra ten:
   - ``YuE2AR``  (``text_encoders.*`` in the repack): token embedding, causal
     layers, final norm and lm head. Writes ABC + semantic codec tokens.
   - ``YuE2NAR`` (``model.diffusion_model.*``): latent in/out projections,
@@ -39,16 +41,120 @@ INSTRUCTIONS = {
 
 
 class YuE2Config:
-    hidden_size = 2048
-    intermediate_size = 6144
-    num_hidden_layers = 28
-    num_attention_heads = 16
-    num_key_value_heads = 8
-    head_dim = 128
-    vocab_size = 184704
-    rms_norm_eps = 1e-6
-    rope_theta = 1000000.0
-    max_position_embeddings = CONTEXT
+    """Qwen3-shaped YuE2 widths. Defaults are YuE2-3B; ``infer_yue2_config``
+    overrides depth (and widths) from a Comfy-Org state dict so 4.6B loads as 38 layers."""
+
+    def __init__(
+        self,
+        hidden_size: int = 2048,
+        intermediate_size: int = 6144,
+        num_hidden_layers: int = 28,
+        num_attention_heads: int = 16,
+        num_key_value_heads: int = 8,
+        head_dim: int = 128,
+        vocab_size: int = 184704,
+        rms_norm_eps: float = 1e-6,
+        rope_theta: float = 1000000.0,
+        max_position_embeddings: int = CONTEXT,
+    ):
+        self.hidden_size = hidden_size
+        self.intermediate_size = intermediate_size
+        self.num_hidden_layers = num_hidden_layers
+        self.num_attention_heads = num_attention_heads
+        self.num_key_value_heads = num_key_value_heads
+        self.head_dim = head_dim
+        self.vocab_size = vocab_size
+        self.rms_norm_eps = rms_norm_eps
+        self.rope_theta = rope_theta
+        self.max_position_embeddings = max_position_embeddings
+
+
+def _layer_count(sd: dict) -> int:
+    idxs = []
+    for key in sd:
+        if not key.startswith("model.layers."):
+            continue
+        parts = key.split(".")
+        if len(parts) < 3:
+            continue
+        try:
+            idxs.append(int(parts[2]))
+        except ValueError:
+            continue
+    if not idxs:
+        raise ValueError("YuE2 checkpoint has no model.layers.* tensors")
+    return max(idxs) + 1
+
+
+def _require_tensor(sd: dict, key: str):
+    tensor = sd.get(key)
+    if tensor is None:
+        raise ValueError(f"YuE2 checkpoint is missing {key}")
+    return tensor
+
+
+def infer_yue2_config(ar_sd: dict, nar_sd: dict) -> YuE2Config:
+    """Read depth and widths from Comfy-stripped AR/NAR state dicts.
+
+    Both towers must have the same layer count: YuE2 pairs AR layer k with NAR layer k.
+    """
+    ar_n = _layer_count(ar_sd)
+    nar_n = _layer_count(nar_sd)
+    if ar_n != nar_n:
+        raise ValueError(f"YuE2 AR has {ar_n} layers, NAR has {nar_n}; both towers must match")
+    embed = _require_tensor(ar_sd, "model.embed_tokens.weight")
+    vocab_size, hidden_size = int(embed.shape[0]), int(embed.shape[1])
+    head_dim = int(_require_tensor(ar_sd, "model.layers.0.self_attn.q_norm.weight").shape[0])
+    qkv_out = int(_require_tensor(ar_sd, "model.layers.0.self_attn.qkv_proj.weight").shape[0])
+    # fused qkv: heads*head_dim + 2*kv_heads*head_dim. For 3B/4.6B, heads*head_dim == hidden.
+    inner = hidden_size
+    rest = qkv_out - inner
+    if rest <= 0 or rest % (2 * head_dim) != 0:
+        raise ValueError(
+            f"YuE2 qkv_proj out dim {qkv_out} does not split as hidden {hidden_size} + 2*kv "
+            f"with head_dim {head_dim}"
+        )
+    kv = rest // 2
+    num_attention_heads = inner // head_dim
+    num_key_value_heads = kv // head_dim
+    if num_attention_heads * head_dim != inner or num_key_value_heads * head_dim != kv:
+        raise ValueError(
+            f"YuE2 qkv_proj out dim {qkv_out} is not a whole number of heads at head_dim {head_dim}"
+        )
+    gate_up = int(_require_tensor(ar_sd, "model.layers.0.mlp.gate_up_proj.weight").shape[0])
+    if gate_up % 2 != 0:
+        raise ValueError(f"YuE2 gate_up_proj out dim {gate_up} is not 2 * intermediate_size")
+    pe = nar_sd.get("latent_pos_embed.pe")
+    max_position_embeddings = int(pe.shape[0]) if pe is not None else CONTEXT
+    return YuE2Config(
+        hidden_size=hidden_size,
+        intermediate_size=gate_up // 2,
+        num_hidden_layers=ar_n,
+        num_attention_heads=num_attention_heads,
+        num_key_value_heads=num_key_value_heads,
+        head_dim=head_dim,
+        vocab_size=vocab_size,
+        max_position_embeddings=max_position_embeddings,
+    )
+
+
+# We keep the underscored name so tests match the ACE-Step infer helper.
+_infer_yue2_config = infer_yue2_config
+
+
+def split_comfy_state_dict(sd: dict):
+    """Split a Comfy-Org all-in-one YuE2 file into AR / NAR dicts (prefixes stripped)."""
+    nar_sd = {
+        k[len("model.diffusion_model.") :]: v
+        for k, v in sd.items()
+        if k.startswith("model.diffusion_model.")
+    }
+    ar_sd = {
+        k[len("text_encoders.") :]: v
+        for k, v in sd.items()
+        if k.startswith("text_encoders.") and k != "text_encoders.yue2_tokenizer_json"
+    }
+    return ar_sd, nar_sd
 
 
 class RMSNorm(nn.Module):
@@ -358,13 +464,14 @@ class YuE2Model(nn.Module, OstrisModelMixin):
     def load_from_state_dict(cls, sd: dict, dtype=torch.bfloat16):
         """``sd`` is a Comfy-Org all-in-one checkpoint (raw keys): bf16, or the int8 convrot repack whose
         ``comfy_quant`` markers attach the shipped quantization directly (no requantization)."""
-        from toolkit.util.comfy_quant_import import Int8Embedding, import_comfy_quantized_layers
-        from toolkit.util.ostris_quant import OstrisLinear
-
-        model = cls()
-        nar_sd = {k[len("model.diffusion_model.") :]: v for k, v in sd.items() if k.startswith("model.diffusion_model.")}
-        ar_sd = {k[len("text_encoders.") :]: v for k, v in sd.items() if k.startswith("text_encoders.") and k != "text_encoders.yue2_tokenizer_json"}
+        ar_sd, nar_sd = split_comfy_state_dict(sd)
+        cfg = infer_yue2_config(ar_sd, nar_sd)
+        print(f"    YuE2: AR/NAR {cfg.num_hidden_layers} layers, hidden {cfg.hidden_size}")
+        model = cls(cfg)
         prequantized = any(k.endswith(".comfy_quant") for k in sd)
+        if prequantized:
+            from toolkit.util.comfy_quant_import import Int8Embedding, import_comfy_quantized_layers
+            from toolkit.util.ostris_quant import OstrisLinear
         for name, module, part in (("NAR", model.nar, nar_sd), ("AR", model.ar, ar_sd)):
             allowed_missing = set()
             if prequantized:
@@ -383,6 +490,13 @@ class YuE2Model(nn.Module, OstrisModelMixin):
             missing = [k for k in missing if k not in allowed_missing]
             if missing:
                 raise ValueError(f"YuE2 {name} missing keys: {missing[:5]} (+{max(0, len(missing) - 5)})")
+            leftover_layers = [k for k in unexpected if k.startswith("model.layers.")]
+            if leftover_layers:
+                raise ValueError(
+                    f"YuE2 {name} leftover layer keys after building {cfg.num_hidden_layers} layers "
+                    f"({len(leftover_layers)}; first: {leftover_layers[:3]}). An older loader that "
+                    "always built 28 layers would have dropped these silently."
+                )
             if unexpected:
                 print(f"    YuE2 {name} unexpected: {len(unexpected)} (first 3: {unexpected[:3]})")
         if not prequantized:
@@ -434,6 +548,20 @@ def merge_nar_lora(model: YuE2Model, ckpt_path: str, scale: float = 1.0):
             ck = torch.load(ckpt_path, map_location="cpu", weights_only=False)
     if getattr(model, "aitk_is_quantized", False):
         raise ValueError("merge_nar_lora needs the bf16 checkpoint; the int8 convrot repack cannot take merged weights")
+    # 7 projections (q/k/v/o + gate/up/down) x A/B per NAR layer
+    n_per_layer = 14
+    n_tensors = len(ck["lora"])
+    if n_tensors % n_per_layer != 0:
+        raise ValueError(
+            f"NAR adapter has {n_tensors} LoRA tensors, which is not a multiple of {n_per_layer} per layer"
+        )
+    adapter_layers = n_tensors // n_per_layer
+    n_nar = len(model.nar.model.layers)
+    if adapter_layers != n_nar:
+        raise ValueError(
+            f"NAR adapter has {adapter_layers} layers, loaded NAR has {n_nar}. "
+            "Adapters made for YuE2-3B (28 layers) do not merge onto YuE2-RS-FTW-4.6B (38 layers)."
+        )
     tensors = iter(ck["lora"])
     cfg = model.cfg
     inner = cfg.num_attention_heads * cfg.head_dim
